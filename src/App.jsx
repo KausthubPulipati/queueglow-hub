@@ -11,7 +11,6 @@ import {
   Copy,
   FileText,
   CalendarDays,
-  Mail,
   Volume2,
   Plus,
   MoreHorizontal,
@@ -56,7 +55,6 @@ const ICONS = {
   clips: Copy,
   note: FileText,
   agenda: CalendarDays,
-  mail: Mail,
 };
 const NAMES = {
   home: 'Home',
@@ -69,7 +67,6 @@ const NAMES = {
   clips: 'Clips',
   note: 'Note',
   agenda: 'Agenda',
-  mail: 'Mail',
 };
 const fmt = (seconds) =>
   `${Math.floor(Math.max(0, seconds) / 60)
@@ -105,7 +102,6 @@ const initial = {
   focus: null,
   folded: true,
   motion: 'idle',
-  mail: null,
 };
 
 export default function App() {
@@ -247,7 +243,7 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [state.settings?.clockShowSeconds, Boolean(state.focus)]);
   const weatherCity = state.settings?.weatherCity?.trim() || '';
-  const showWeather = (state.settings?.homeWidgets || ['jobs', 'music', 'focus', 'mail']).includes(
+  const showWeather = (state.settings?.homeWidgets || ['jobs', 'music', 'focus']).includes(
     'weather',
   );
   useEffect(() => {
@@ -355,13 +351,19 @@ export default function App() {
     setSuccess('');
     try {
       if (!updateState.supported) {
-        setSuccess(updateState.message || 'In-app updates are available in the Windows install.');
+        setSuccess(updateState.message || 'In-app updates require a packaged release.');
       } else if (updateState.status === 'downloaded') {
         await window.hub.installUpdate();
       } else if (updateState.status === 'available') {
-        setSuccess(
-          'The update is downloading in the background. It installs when you quit Queueglow.',
-        );
+        if (updateState.manualDownload) {
+          const next = await window.hub.downloadUpdate();
+          setUpdateState(next);
+          if (next.status === 'error') setError(next.message);
+        } else {
+          setSuccess(
+            'The update is downloading in the background. It installs when you quit Queueglow.',
+          );
+        }
       } else {
         const next = await window.hub.checkForUpdates();
         setUpdateState(next);
@@ -429,6 +431,10 @@ export default function App() {
       <button
         className="island-notch"
         aria-label="Open Queueglow"
+        onMouseEnter={() => {
+          if (state.folded && state.settings?.islandExpansion !== 'click')
+            call(() => window.hub.expand());
+        }}
         aria-expanded={!state.folded}
         onClick={() => state.folded && call(() => window.hub.expand())}
       >
@@ -536,7 +542,9 @@ export default function App() {
               {updateState.status === 'downloaded'
                 ? 'Restart to update'
                 : updateState.status === 'available'
-                  ? 'Updating in background…'
+                  ? updateState.manualDownload
+                    ? 'Download update'
+                    : 'Updating in background…'
                   : updateState.status === 'downloading'
                     ? `Updating ${updateState.percent || 0}%`
                     : updateState.status === 'checking'
@@ -572,7 +580,6 @@ export default function App() {
             remaining={remaining}
             weather={weather}
             navigate={navigate}
-            openUnread={() => window.hub.mailOpenUnread()}
             play={() => {
               navigate('music');
               if (activeTrack) setPlaying(true);
@@ -975,61 +982,6 @@ export default function App() {
             setAgendaEnd={setAgendaEnd}
           />
         )}
-        {page === 'mail' && (
-          <section className="mail-page">
-            {(() => {
-              const mail = state.mail || { configured: false, connected: false };
-              return (
-                <>
-                  <div className="mail-heading">
-                    <div>
-                      <div className="eyebrow">GOOGLE MAIL</div>
-                      <h1>{mail.connected ? `${mail.unread ?? 0} unread` : 'Unread mail'}</h1>
-                    </div>
-                    <div className="mail-actions">
-                      {mail.connected ? (
-                        <>
-                          <button
-                            className="soft-button"
-                            onClick={() => window.hub.mailOpenUnread()}
-                          >
-                            Open unread <ExternalLink size={12} />
-                          </button>
-                          <button
-                            className="soft-button"
-                            onClick={() => window.hub.mailDisconnect()}
-                          >
-                            Disconnect
-                          </button>
-                        </>
-                      ) : mail.configured ? (
-                        <button
-                          className="soft-button"
-                          disabled={!mail.configured || mail.loading}
-                          onClick={() => window.hub.mailConnect().catch(() => {})}
-                        >
-                          {mail.loading ? 'Opening Google…' : 'Sign in with Google'}
-                        </button>
-                      ) : (
-                        <button className="soft-button" onClick={() => window.hub.mailOpenUnread()}>
-                          Open Gmail <ExternalLink size={12} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <p className="mail-hint">
-                    {mail.error ||
-                      (mail.connected
-                        ? 'Queueglow reads only the unread label count. Click the count on Home to open unread Gmail.'
-                        : mail.configured
-                          ? 'Sign in to show your unread Gmail count on Home. Queueglow does not read message content or change labels.'
-                          : 'Gmail opens in your browser. Queueglow does not sign in to or read your mail.')}
-                  </p>
-                </>
-              );
-            })()}
-          </section>
-        )}
         {page === 'all' && (
           <section className="all-page">
             <div className="page-title">All apps</div>
@@ -1326,28 +1278,50 @@ function MusicPage({
   const percent = system?.duration ? Math.min(100, (position / system.duration) * 100) : progress;
   const control = (action, seconds) =>
     system ? call(() => window.hub.mediaControl(action, seconds)) : null;
+  const echoInstalled = state.system?.echoInstalled;
   return (
-    <section className="music-page">
-      <div className="album-placeholder">
-        {system?.artwork ? (
-          <img
-            className="music-art-image album-art"
-            src={system.artwork}
-            alt={`${title} cover art`}
-          />
-        ) : (
-          <Music2 size={96} />
+    <section className={`music-page${echoInstalled ? ' music-page-echo' : ''}`}>
+      <div className="music-cover-column">
+        <div className="album-placeholder">
+          {system?.artwork ? (
+            <img
+              className="music-art-image album-art"
+              src={system.artwork}
+              alt={`${title} cover art`}
+            />
+          ) : (
+            <Music2 size={96} />
+          )}
+        </div>
+        {echoInstalled && (
+          <div className="echo-actions">
+            <button className="soft-button" onClick={() => call(() => window.hub.launchEcho(true))}>
+              Open Echo Music
+            </button>
+            <button
+              className="soft-button"
+              onClick={() => call(() => window.hub.launchEcho(false))}
+            >
+              {state.system.echoVisible
+                ? 'Hide window'
+                : state.system.echoRunning
+                  ? 'Keep in tray'
+                  : 'Start in tray'}
+            </button>
+          </div>
         )}
       </div>
       <div className="music-info">
-        <div className="eyebrow">{system ? 'WINDOWS MEDIA' : 'LOCAL MUSIC'}</div>
+        <div className="eyebrow">
+          {system?.source === 'Echo Music' ? 'ECHO MUSIC' : system ? 'SYSTEM MEDIA' : 'LOCAL MUSIC'}
+        </div>
         <h1>{title}</h1>
         <p>
           {system
-            ? system.artist || 'Current Windows media session'
+            ? system.artist || 'Current system media session'
             : activeTrack
               ? 'Playing from your files'
-              : 'Add audio files or play music in another Windows app.'}
+              : 'Add audio files or play music in another app.'}
         </p>
         {lyric && (
           <p className="music-lyric" aria-label="Current lyric" aria-live="off">
@@ -1591,8 +1565,8 @@ function AgendaPage({
     </section>
   );
 }
-function HomePage({ now, jobsToday, state, remaining, navigate, openUnread, play, weather }) {
-  const widgets = state.settings?.homeWidgets || ['jobs', 'music', 'focus', 'mail'];
+function HomePage({ now, jobsToday, state, remaining, navigate, play, weather }) {
+  const widgets = state.settings?.homeWidgets || ['jobs', 'music', 'focus'];
   const nextEvent = state.agenda
     .filter((event) => new Date(event.starts_at) >= now)
     .sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at))[0];
@@ -1652,8 +1626,8 @@ function HomePage({ now, jobsToday, state, remaining, navigate, openUnread, play
               <small>
                 {state.systemMedia
                   ? state.systemMedia.playing
-                    ? `${state.systemMedia.artist || 'Windows media'} · Playing`
-                    : `${state.systemMedia.artist || 'Windows media'} · Paused`
+                    ? `${state.systemMedia.artist || 'System media'} · Playing`
+                    : `${state.systemMedia.artist || 'System media'} · Paused`
                   : state.audio.length
                     ? 'Ready to play'
                     : 'Add your songs'}
@@ -1671,29 +1645,6 @@ function HomePage({ now, jobsToday, state, remaining, navigate, openUnread, play
             <span className="card-number mono">{fmt(remaining)}</span>
             <span>{state.focus ? 'Focus in progress' : 'Focus, ready'}</span>
             <Play className="round-icon" size={18} />
-          </button>
-        )}
-        {widgets.includes('mail') && (
-          <button
-            key="mail"
-            className="home-widget home-widget-mail"
-            onClick={() =>
-              state.mail?.connected
-                ? openUnread()
-                : state.mail?.configured
-                  ? navigate('mail')
-                  : openUnread()
-            }
-          >
-            <span className="card-number mono">
-              {state.mail?.connected ? (state.mail.unread ?? 0) : '↗'}
-            </span>
-            <span>{state.mail?.connected ? 'unread emails' : 'Open Gmail'}</span>
-            {state.mail?.connected ? (
-              <ExternalLink className="round-icon" size={18} />
-            ) : (
-              <Mail className="round-icon" size={18} />
-            )}
           </button>
         )}
         {widgets.includes('weather') && (

@@ -29,7 +29,6 @@ const { mainPage, hoverNotch, moveSystemCursor } = require('./window.cjs');
       'Clips',
       'Note',
       'Agenda',
-      'Mail',
     ];
     const results = [];
     for (const name of names) {

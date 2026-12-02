@@ -18,15 +18,27 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const { autoUpdater } = require('electron-updater');
-const { HubStore } = require('./store.cjs');
+const { HubStore, isProgramShortcut, shortcutExtensions } = require('./store.cjs');
 const hooks = require('./hooks.cjs');
 const { MediaBridge } = require('./media.cjs');
-const { MailBridge } = require('./mail.cjs');
+const { echoInstalled, launchEcho, requestEcho } = require('./echo-music.cjs');
 const { discoverCli, chooseProvider, askCli, clipAnswer } = require('./robo-cli.cjs');
 const { DURATION_MS, IDLE_SECONDS, gaze } = require('./island-motion.cjs');
+const {
+  linuxLaunchOnLogin,
+  setLinuxLaunchOnLogin,
+  updateLinuxApplicationEntry,
+} = require('./linux-autostart.cjs');
+const { openLinuxSettings, launchDesktopApp } = require('./linux-system.cjs');
 const { wallpaperAccent } = require('./wallpaper.cjs');
 
+// Native Wayland does not let the island position itself at the screen edge.
+const linuxX11 =
+  process.platform === 'linux' &&
+  Boolean(process.env.DISPLAY) &&
+  (app.commandLine.getSwitchValue('ozone-platform') === 'x11' || !process.env.WAYLAND_DISPLAY);
 if (process.env.QUEUEGLOW_SOFTWARE_RENDER === '1') app.disableHardwareAcceleration();
 
 const root =
@@ -34,34 +46,11 @@ const root =
   path.join(process.env.LOCALAPPDATA || app.getPath('userData'), 'Queueglow');
 const ipcRoot = path.join(root, 'ipc');
 
-function removeLegacyGmailSession() {
-  const file = path.join(root, 'gmail-session.bin');
-  let token = '';
-  try {
-    if (safeStorage.isEncryptionAvailable()) {
-      const session = JSON.parse(safeStorage.decryptString(fs.readFileSync(file)));
-      token = String(session.refresh_token || session.access_token || '');
-    }
-  } catch {}
-  try {
-    fs.rmSync(file, { force: true });
-  } catch {}
-  if (token) {
-    void fetch('https://oauth2.googleapis.com/revoke', {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ token }),
-      signal: AbortSignal.timeout(8000),
-    }).catch(() => {});
-  }
-}
-
 let store,
   win,
   settingsWin,
   tray,
   mediaBridge,
-  mailBridge,
   folded = true,
   targetFolded = true,
   motion = 'idle',
@@ -116,7 +105,8 @@ function resetIslandBounds() {
 
 function islandInput(fold) {
   const clickableNotch = fold && store.setting('islandExpansion') === 'click';
-  if (clickableNotch && ['win32', 'linux'].includes(process.platform)) {
+  const captureNotch = fold && (clickableNotch || linuxX11);
+  if (captureNotch && (process.platform === 'win32' || linuxX11)) {
     const area = win.getBounds();
     const zoom = win.webContents.getZoomFactor();
     const width = Math.round(FOLDED.width * zoom);
@@ -129,11 +119,16 @@ function islandInput(fold) {
       },
     ]);
     shapedNotch = true;
+  } else if (linuxX11) {
+    // An empty shape leaves the X11 window with no visible or interactive area.
+    const { width, height } = win.getBounds();
+    win.setShape([{ x: 0, y: 0, width, height }]);
+    shapedNotch = false;
   } else if (shapedNotch) {
     win.setShape([]);
     shapedNotch = false;
   }
-  const ignore = fold && !clickableNotch;
+  const ignore = fold && !captureNotch;
   win.setIgnoreMouseEvents(ignore, ignore ? { forward: true } : undefined);
 }
 
@@ -166,7 +161,6 @@ function emit(extra = {}) {
       system: mediaBridge?.system || null,
       wallpaperColor: store.setting('wallpaperSync') ? wallpaperColor : null,
       roboCapabilities: roboCapabilities(),
-      mail: mailBridge?.state() || null,
       folded,
       motion,
       ...extra,
@@ -185,7 +179,6 @@ function current() {
     system: mediaBridge?.system || null,
     wallpaperColor: store.setting('wallpaperSync') ? wallpaperColor : null,
     roboCapabilities: roboCapabilities(),
-    mail: mailBridge?.state() || null,
     folded,
     motion,
   };
@@ -256,7 +249,8 @@ function setIslandHidden(hidden) {
 }
 function pointerInsideNotch(point) {
   const rect = win.getBounds();
-  const notch = islandSize(FOLDED);
+  const zoom = win.webContents.getZoomFactor();
+  const notch = { width: FOLDED.width * zoom, height: FOLDED.height * zoom };
   return (
     point.x >= rect.x + (rect.width - notch.width) / 2 &&
     point.x < rect.x + (rect.width + notch.width) / 2 &&
@@ -428,6 +422,8 @@ function openWindow() {
     resizable: false,
     maximizable: false,
     skipTaskbar: true,
+    // Mutter excludes utility windows from its taskbar and app switcher.
+    ...(linuxX11 ? { type: 'utility' } : {}),
     alwaysOnTop: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -481,6 +477,19 @@ function openTray() {
           resize(false);
         },
       },
+      ...(echoInstalled()
+        ? [
+            {
+              label: 'Echo Music in background',
+              click: () => launchEcho(false).catch(console.warn),
+            },
+            { label: 'Show Echo Music', click: () => launchEcho(true).catch(console.warn) },
+            { label: 'Echo Music: Play / Pause', click: () => requestEcho('playPause') },
+            { label: 'Echo Music: Previous', click: () => requestEcho('previous') },
+            { label: 'Echo Music: Next', click: () => requestEcho('next') },
+            { label: 'Quit Echo Music', click: () => requestEcho('quit') },
+          ]
+        : []),
       { label: 'Fold to eyes', click: () => resize(true) },
       { label: 'Settings', click: () => openSettingsWindow() },
       { type: 'separator' },
@@ -494,9 +503,38 @@ function openTray() {
   });
 }
 
-function hookScript() {
+function canLaunchOnLogin() {
+  return (
+    app.isPackaged &&
+    (process.platform === 'win32' ||
+      (process.platform === 'linux' && Boolean(process.env.APPIMAGE)))
+  );
+}
+
+function nativeCodexHook(provider) {
+  return provider === 'codex' && process.platform === 'linux' && fs.existsSync('/usr/bin/python3');
+}
+
+function hookScript(provider) {
+  if (nativeCodexHook(provider)) return path.join(root, 'agent_hook.py');
   const packaged = path.join(process.resourcesPath, 'agent_hook.ps1');
   return fs.existsSync(packaged) ? packaged : path.join(__dirname, 'agent_hook.ps1');
+}
+
+function changeAgentHook(provider, action) {
+  const executable = hookScript(provider);
+  if (action === 'connect' && process.platform !== 'win32') {
+    if (!nativeCodexHook(provider)) throw new Error('Hooks are unavailable for this agent');
+    const temporary = executable + '.' + crypto.randomUUID();
+    try {
+      fs.copyFileSync(path.join(__dirname, 'agent_hook.py'), temporary, fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(temporary, 0o600);
+      fs.renameSync(temporary, executable);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+  }
+  return hooks.change(provider, action, executable);
 }
 
 function settingsActivity(state) {
@@ -524,7 +562,9 @@ function currentSettings() {
   const connections = Object.fromEntries(
     ['codex', 'claude'].map((provider) => {
       try {
-        return [provider, hooks.registrationStatus(provider, hookScript())];
+        const status = hooks.registrationStatus(provider, hookScript(provider));
+        if (process.platform === 'win32' || nativeCodexHook(provider)) return [provider, status];
+        return [provider, status === 'disconnected' ? 'unsupported' : 'remove-only'];
       } catch {
         return [provider, 'unavailable'];
       }
@@ -538,9 +578,12 @@ function currentSettings() {
     activity: settingsActivity(state),
     connections,
     notificationsAvailable: Notification.isSupported(),
-    canLaunchOnLogin: app.isPackaged && process.platform === 'win32',
+    canLaunchOnLogin: canLaunchOnLogin(),
     launchOnLogin:
-      app.isPackaged && process.platform === 'win32' && app.getLoginItemSettings().openAtLogin,
+      canLaunchOnLogin() &&
+      (process.platform === 'linux'
+        ? linuxLaunchOnLogin()
+        : app.getLoginItemSettings().openAtLogin),
     robo: {
       provider: robo.provider,
       codex: !!robo.cli.codex,
@@ -579,6 +622,8 @@ function openSettingsWindow(section = 'home') {
   }
   const next = new BrowserWindow({
     title: 'Queueglow Settings',
+    skipTaskbar: true,
+    ...(linuxX11 ? { type: 'utility' } : {}),
     width: 1120,
     height: 800,
     minWidth: 760,
@@ -718,7 +763,7 @@ function registerSettings() {
     if (_event.sender !== settingsWin?.webContents) throw new Error('Invalid settings sender');
     const result = await dialog.showOpenDialog(settingsWin, {
       properties: ['openFile'],
-      filters: [{ name: 'Windows apps and shortcuts', extensions: ['exe', 'lnk'] }],
+      filters: [{ name: 'Desktop apps and shortcuts', extensions: shortcutExtensions }],
     });
     return result.canceled ? null : result.filePaths[0];
   });
@@ -726,10 +771,12 @@ function registerSettings() {
     store.setAppVisible(id, value);
     emit();
   });
-  settings('hook', (provider, action) => hooks.change(provider, action, hookScript()));
+  settings('hook', changeAgentHook);
   settings('login', (openAtLogin) => {
-    if (!app.isPackaged || process.platform !== 'win32') throw new Error('Startup is unavailable');
+    if (!canLaunchOnLogin()) throw new Error('Startup is unavailable');
     if (typeof openAtLogin !== 'boolean') throw new Error('Invalid startup preference');
+    if (process.platform === 'linux')
+      return setLinuxLaunchOnLogin(openAtLogin, process.env.APPIMAGE);
     app.setLoginItemSettings({ openAtLogin, path: process.execPath });
   });
   settings('roboKey', saveRoboKey);
@@ -744,12 +791,9 @@ function registerSettings() {
     const shortcut = store.setting('customShortcuts')[index];
     if (!shortcut) throw new Error('Shortcut has not been configured');
     if (shortcut.type === 'program') {
-      if (
-        !path.isAbsolute(shortcut.path) ||
-        !['.exe', '.lnk'].includes(path.extname(shortcut.path).toLowerCase()) ||
-        !fs.existsSync(shortcut.path)
-      )
+      if (!isProgramShortcut(shortcut.path))
         throw new Error('The selected app is no longer available');
+      if (process.platform === 'linux') return launchDesktopApp(shortcut.path);
       const error = await shell.openPath(shortcut.path);
       if (error) throw new Error(error);
       return true;
@@ -793,25 +837,10 @@ function register() {
     }
   });
   ipcMain.handle('state', current);
-  ipcMain.handle('mail:state', (event) => {
-    if (event.sender !== win?.webContents) throw new Error('Invalid mail request');
-    return mailBridge.state();
-  });
-  ipcMain.handle('mail:connect', (event) => {
-    if (event.sender !== win?.webContents) throw new Error('Invalid mail request');
-    return mailBridge.connect();
-  });
-  ipcMain.handle('mail:disconnect', (event) => {
-    if (event.sender !== win?.webContents) throw new Error('Invalid mail request');
-    return mailBridge.disconnect();
-  });
-  ipcMain.handle('mail:refresh', (event) => {
-    if (event.sender !== win?.webContents) throw new Error('Invalid mail request');
-    return mailBridge.refresh();
-  });
-  ipcMain.handle('mail:openGmail', (event) => {
-    if (event.sender !== win?.webContents) throw new Error('Invalid mail request');
-    return shell.openExternal('https://mail.google.com/mail/u/0/#search/is%3Aunread');
+  ipcMain.handle('echoMusic:launch', (event, show) => {
+    if (event.sender !== win?.webContents || typeof show !== 'boolean')
+      throw new Error('Invalid Echo Music request');
+    return launchEcho(show);
   });
   ipcMain.handle('updates:state', () => updateState);
   ipcMain.handle('updates:check', async () => {
@@ -998,9 +1027,10 @@ function register() {
       display: 'ms-settings:display',
     };
     if (!Object.hasOwn(urls, target)) throw new Error('Invalid system settings target');
+    if (process.platform === 'linux') return openLinuxSettings(target);
     return shell.openExternal(urls[target]);
   });
-  ipcMain.handle('hooks', (_e, action, provider) => hooks.change(provider, action, hookScript()));
+  ipcMain.handle('hooks', (_e, action, provider) => changeAgentHook(provider, action));
   ipcMain.handle('decide', (_e, id, behavior) => {
     if (!['allow', 'deny'].includes(behavior) || !/^[0-9a-f-]{36}$/i.test(id))
       throw new Error('Invalid decision');
@@ -1058,19 +1088,32 @@ function updaterErrorMessage(error) {
 
 function configureUpdater() {
   const metadata = path.join(process.resourcesPath, 'app-update.yml');
-  const supported = process.platform === 'win32' && app.isPackaged && fs.existsSync(metadata);
+  const linuxAppImage = process.platform === 'linux' && Boolean(process.env.APPIMAGE);
+  const supported =
+    (process.platform === 'win32' || linuxAppImage) && app.isPackaged && fs.existsSync(metadata);
   updateState = {
     supported,
     status: 'idle',
+    manualDownload: false,
     version: app.getVersion(),
     message: supported
       ? ''
-      : 'In-app updates are available after installing Queueglow for Windows.',
+      : 'In-app updates require the Windows installer or Linux AppImage release.',
   };
   if (!supported) return;
 
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
+  if (linuxAppImage) {
+    autoUpdater.on('appimage-filename-updated', (destination) => {
+      try {
+        if (linuxLaunchOnLogin(process.env.APPIMAGE)) setLinuxLaunchOnLogin(true, destination);
+        updateLinuxApplicationEntry(process.env.APPIMAGE, destination);
+      } catch (error) {
+        console.warn('Could not update the desktop launch entries:', error.message);
+      }
+    });
+  }
   autoUpdater.on('checking-for-update', () => {
     updateState = { ...updateState, status: 'checking', message: 'Checking for updates…' };
     sendUpdateState();
@@ -1206,25 +1249,31 @@ async function askRoboGemini(prompt, screenshot) {
   if (!answer) throw new Error('Gemini returned no answer. Try a different question.');
   return clipAnswer(answer);
 }
-app.whenReady().then(() => {
+async function lockLinuxInstance() {
+  if (process.platform !== 'linux' || !app.isPackaged) return true;
+  let locked = app.requestSingleInstanceLock();
+  // electron-updater can spawn the replacement before the original process exits.
+  if (process.env.APPIMAGE_SILENT_INSTALL === 'true') {
+    for (let attempt = 0; !locked && attempt < 20; attempt++) {
+      await delay(150);
+      locked = app.requestSingleInstanceLock();
+    }
+  }
+  if (locked) {
+    app.on('second-instance', () => {
+      if (quitting || !win || win.isDestroyed()) return;
+      win.show();
+      resize(false);
+      win.focus();
+    });
+  }
+  return locked;
+}
+
+app.whenReady().then(async () => {
+  if (!(await lockLinuxInstance())) return app.exit(0);
   fs.mkdirSync(root, { recursive: true });
-  removeLegacyGmailSession();
   store = new HubStore(root);
-  let googleClientId = '';
-  try {
-    googleClientId = JSON.parse(
-      fs.readFileSync(path.join(__dirname, '..', 'dist', 'queueglow-google-oauth.json'), 'utf8'),
-    ).clientId;
-  } catch {}
-  mailBridge = new MailBridge({
-    clientId: googleClientId,
-    file: path.join(root, 'google-mail-session.bin'),
-    safeStorage,
-    openExternal: (url) => shell.openExternal(url),
-    onChange: (mail) => emit({ mail }),
-  });
-  mailBridge.initialize().catch(() => {});
-  setInterval(() => mailBridge?.refresh().catch(() => {}), 5 * 60 * 1000);
   register();
   configureUpdater();
   try {

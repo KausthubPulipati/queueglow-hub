@@ -3,6 +3,18 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 
+const shortcutExtensions = process.platform === 'linux' ? ['desktop'] : ['exe', 'lnk'];
+
+function isProgramShortcut(programPath) {
+  return (
+    typeof programPath === 'string' &&
+    programPath.length <= 2048 &&
+    path.isAbsolute(programPath) &&
+    shortcutExtensions.includes(path.extname(programPath).slice(1).toLowerCase()) &&
+    fs.statSync(programPath, { throwIfNoEntry: false })?.isFile()
+  );
+}
+
 const APP_IDS = [
   'home',
   'codex',
@@ -14,7 +26,6 @@ const APP_IDS = [
   'clips',
   'note',
   'agenda',
-  'mail',
 ];
 const MODE_DEFAULTS = [
   ['work', 'Work', 50 * 60],
@@ -54,7 +65,7 @@ const SETTING_DEFAULTS = {
   clockLeadingZero: false,
   showDate: true,
   weatherCity: '',
-  homeWidgets: ['jobs', 'music', 'focus', 'mail', 'weather', 'agenda'],
+  homeWidgets: ['jobs', 'music', 'focus', 'weather', 'agenda'],
   islandExpansion: 'hover',
   restingIndicator: 'eyes',
   roboAppearance: 'cyan',
@@ -152,7 +163,10 @@ class HubStore {
   setting(key) {
     if (!Object.hasOwn(SETTING_DEFAULTS, key)) throw new Error('Unknown setting');
     const row = this.db.prepare('SELECT value_json FROM settings WHERE key=?').get(key);
-    return row ? JSON.parse(row.value_json) : SETTING_DEFAULTS[key];
+    const value = row ? JSON.parse(row.value_json) : SETTING_DEFAULTS[key];
+    return key === 'homeWidgets' && Array.isArray(value)
+      ? value.filter((widget) => widget !== 'mail')
+      : value;
   }
 
   writeSetting(key, value) {
@@ -179,10 +193,10 @@ class HubStore {
               ? typeof value === 'string' && value.trim().length <= 80
               : key === 'homeWidgets'
                 ? Array.isArray(value) &&
-                  value.length <= 6 &&
+                  value.length <= 5 &&
                   new Set(value).size === value.length &&
                   value.every((widget) =>
-                    ['jobs', 'music', 'focus', 'mail', 'weather', 'agenda'].includes(widget),
+                    ['jobs', 'music', 'focus', 'weather', 'agenda'].includes(widget),
                   )
                 : key === 'customAccent' || key === 'clockColor'
                   ? typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
@@ -204,17 +218,10 @@ class HubStore {
       if (typeof label !== 'string' || !label.trim() || label.trim().length > 32)
         throw new Error('Enter a shortcut label of 1 to 32 characters');
       if (!['website', 'program'].includes(type))
-        throw new Error('Choose a website or Windows app');
+        throw new Error('Choose a website or desktop app');
       if (type === 'program') {
-        if (
-          typeof programPath !== 'string' ||
-          !path.isAbsolute(programPath) ||
-          programPath.length > 2048 ||
-          !['.exe', '.lnk'].includes(path.extname(programPath).toLowerCase()) ||
-          !fs.existsSync(programPath) ||
-          !fs.statSync(programPath).isFile()
-        )
-          throw new Error('Choose an existing Windows app or shortcut');
+        if (!isProgramShortcut(programPath))
+          throw new Error('Choose an existing desktop app or shortcut');
         entry = { label: label.trim(), type, path: programPath };
       } else {
         let target;
@@ -459,6 +466,7 @@ class HubStore {
       apps: this.db
         .prepare('SELECT app_id AS id,visible,sort_order FROM app_preferences ORDER BY sort_order')
         .all()
+        .filter((row) => APP_IDS.includes(row.id))
         .map((row) => ({ ...row, visible: !!row.visible })),
       jobs: this.db.prepare('SELECT * FROM agent_jobs ORDER BY updated_at DESC LIMIT 20').all(),
       events: this.db
@@ -497,4 +505,4 @@ class HubStore {
   }
 }
 
-module.exports = { HubStore, APP_IDS, MAX_TRAY_FILE };
+module.exports = { HubStore, APP_IDS, MAX_TRAY_FILE, isProgramShortcut, shortcutExtensions };

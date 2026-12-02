@@ -67,6 +67,19 @@
       ],
       "artifactName": "QueueglowHub-Setup-${version}.${ext}"
     },
+    "linux": {
+      "executableArgs": [
+        "--ozone-platform=x11"
+      ],
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
     "nsis": {
       "oneClick": false,
       "perMachine": false,

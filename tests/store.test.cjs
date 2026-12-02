@@ -18,7 +18,8 @@ function withStore(fn) {
 }
 test('local flows persist safely and reject invalid input', () =>
   withStore((store) => {
-    assert.equal(store.state().apps.length, 11);
+    assert.equal(store.state().apps.length, 10);
+    assert.equal(store.state().apps.some(({ id }) => id === 'mail'), false);
     assert.equal(store.state().settings.clipboardEnabled, false);
     store.setSetting('clipboardEnabled', true);
     assert.equal(store.setting('clipboardEnabled'), true);
@@ -157,7 +158,10 @@ test('settings validate and persist island, notification, and shortcut preferenc
     assert.throws(() => store.setSetting('customShortcuts', []), /Invalid setting/);
     assert.throws(() => store.setting('constructor'), /Unknown setting/);
     assert.throws(() => store.setShortcut(4, null), /Invalid shortcut slot/);
-    const appPath = path.join(root, 'notepad.exe');
+    const appPath = path.join(
+      root,
+      process.platform === 'linux' ? 'notepad.desktop' : 'notepad.exe',
+    );
     fs.writeFileSync(appPath, 'placeholder');
     assert.deepEqual(store.setShortcut(2, { label: 'Notepad', type: 'program', path: appPath }), {
       label: 'Notepad',
@@ -167,7 +171,7 @@ test('settings validate and persist island, notification, and shortcut preferenc
     assert.throws(
       () =>
         store.setShortcut(2, { label: 'Bad', type: 'program', path: path.join(root, 'bad.txt') }),
-      /Windows app/,
+      /desktop app/,
     );
     assert.throws(() => store.setShortcut(3, { label: '', url: 'https://example.com' }), /label/);
     for (const url of [
@@ -198,7 +202,7 @@ test('settings validate and persist island, notification, and shortcut preferenc
     assert.deepEqual(reopened.setting('customShortcuts')[2], {
       label: 'Notepad',
       type: 'program',
-      path: path.join(root, 'notepad.exe'),
+      path: path.join(root, process.platform === 'linux' ? 'notepad.desktop' : 'notepad.exe'),
     });
     reopened.setShortcut(3, null);
     reopened.setShortcut(2, null);
